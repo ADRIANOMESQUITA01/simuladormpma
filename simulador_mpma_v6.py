@@ -1,0 +1,286 @@
+
+import json
+import streamlit as st
+import pandas as pd
+
+st.set_page_config(page_title="Simulador MPMA – v6", layout="wide")
+st.title("Simulador MPMA – v6")
+
+# ------------ Utilidades ------------
+def fmt_moeda(v):
+    try:
+        v = float(v)
+    except Exception:
+        v = 0.0
+    return f"R$ {v:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+LETRAS = ["A","B","C","D","E","F","G","H","I","J","K"]
+
+def classe_por_padrao(p):
+    if 1 <= p <= 5: return "A"
+    if 6 <= p <= 10: return "B"
+    if 11 <= p <= 15: return "C"
+    return None
+
+def normaliza_cargo(c):
+    c = (c or "").strip().lower()
+    if "analista" in c: return "Analista Ministerial"
+    if "auxiliar" in c: return "Auxiliar Ministerial"
+    if "téc" in c or "tecn" in c: return "Técnico Ministerial"
+    return c
+
+def ats_percent(anos):
+    blocos = max(0, anos // 5)
+    return min(blocos * 0.05, 0.35)
+
+def buscar_enquadramentos(valor_ref, tabela_nova):
+    iguais, superiores = [], []
+    min_sup = None
+    for nivel, linha in tabela_nova.items():
+        for padrao, valor in linha.items():
+            if abs(valor - valor_ref) < 1e-2:
+                iguais.append((nivel, padrao, valor))
+            elif valor > valor_ref:
+                if (min_sup is None) or (valor < min_sup):
+                    min_sup = valor
+                    superiores = [(nivel, padrao, valor)]
+                elif abs(valor - min_sup) < 1e-9:
+                    superiores.append((nivel, padrao, valor))
+    if iguais:
+        return sorted(iguais, key=lambda x: (x[0], x[1]))
+    return sorted(superiores, key=lambda x: (x[0], x[1]))
+
+# ---------- Carregamento de dados ----------
+JSON_PATH = "dicionario.json"
+@st.cache_data
+def carregar_tabelas():
+    with open(JSON_PATH, "r", encoding="utf-8") as f:
+        return json.load(f)
+tabelas = carregar_tabelas()
+AQ_ATUAL = tabelas["AQ_atual"]
+AQ_NOVO  = tabelas["AQ_novo"]
+
+def cargas_disponiveis_para_cargo(cargo_norm):
+    return [ck for ck, cmap in tabelas.get("FGV", {}).items() if cargo_norm in cmap]
+
+# ---------- Entradas ----------
+c1, c2, c3 = st.columns([1.2, 1, 1])
+with c1:
+    cargo = st.selectbox("Cargo", ["Analista Ministerial", "Técnico Ministerial", "Auxiliar Ministerial"])
+with c2:
+    padrao = st.number_input("Padrão atual (1 a 15)", min_value=1, max_value=15, value=15, step=1)
+with c3:
+    carga = st.selectbox("Carga horária (plano FGV)", ["30h", "35h"])
+
+c4, c5, c6 = st.columns(3)
+with c4:
+    titulo_atual = st.selectbox("Título atual (AQ atual)", ["Nenhum","Graduacao","Especializacao","Mestrado","Doutorado"])
+with c5:
+    titulo_novo = st.selectbox("Título novo (AQ novo)", ["Nenhum","Graduacao","Especializacao","Mestrado","Doutorado"])
+with c6:
+    anos_servico = st.number_input("Anos de serviço (ATS)", min_value=0, max_value=50, value=18, step=1)
+
+idade = st.number_input("Idade atual", min_value=18, max_value=74, value=40, step=1)
+anos_restantes = max(0, 75 - idade)
+
+classe = classe_por_padrao(padrao)
+st.info(f"Classe atual inferida pelo Padrão {padrao}: {classe} (A:1–5, B:6–10, C:11–15)")
+
+# ---------- Validações ----------
+cargo_norm = normaliza_cargo(cargo)
+if cargo_norm == "Auxiliar Ministerial" and carga == "35h":
+    st.error("Auxiliar Ministerial não possui tabela FGV de 35h. Selecione 30h.")
+    st.stop()
+
+venc_atual = (
+    tabelas.get("atual", {})
+           .get(cargo_norm, {})
+           .get(classe, {})
+           .get(str(padrao), None)
+)
+if venc_atual is None:
+    st.error("Combinação não encontrada na carreira atual.")
+    st.stop()
+
+cargas_ok = cargas_disponiveis_para_cargo(cargo_norm)
+carga_usada = carga if (carga in tabelas.get("FGV", {}) and cargo_norm in tabelas["FGV"][carga]) else (cargas_ok[0] if cargas_ok else None)
+if carga_usada is None:
+    st.error("Não há nenhuma carga horária disponível para este cargo no dicionário FGV.")
+    st.stop()
+tabela_nova = tabelas["FGV"][carga_usada][cargo_norm]
+
+# ---------- Simular ----------
+if st.button("Simular"):
+    st.session_state["simulou"] = True
+    valor_ref = venc_atual * 1.061
+    possibilidades = buscar_enquadramentos(valor_ref, tabela_nova)
+
+    aq_atual_pct = AQ_ATUAL.get(titulo_atual, 0.0)
+    aq_novo_pct  = AQ_NOVO.get(titulo_novo, 0.0)
+    ats_pct      = ats_percent(anos_servico)
+
+    total_atual_com_61 = (venc_atual + (aq_atual_pct * venc_atual) + (ats_pct * venc_atual)) * 1.061
+
+    st.session_state["possibilidades_cache"] = possibilidades
+    st.session_state["total_atual_com_61"] = total_atual_com_61
+    st.session_state["aq_novo_pct"] = aq_novo_pct
+    st.session_state["ats_pct"] = ats_pct
+    st.session_state["carga_atual_key"] = str(carga_usada)
+    st.session_state["venc_atual"] = venc_atual
+    st.session_state["tabela_nova"] = tabela_nova
+    st.session_state["cargo_norm"] = cargo_norm
+
+# ---------- Pós-simulação ----------
+if st.session_state.get("simulou"):
+    possibilidades = st.session_state.get("possibilidades_cache", [])
+    total_atual_com_61 = st.session_state.get("total_atual_com_61", 0.0)
+    aq_novo_pct = st.session_state.get("aq_novo_pct", 0.0)
+    ats_pct = st.session_state.get("ats_pct", 0.0)
+    venc_atual = st.session_state.get("venc_atual", 0.0)
+    tabela_nova = st.session_state.get("tabela_nova", {})
+    cargo_norm = st.session_state.get("cargo_norm", "")
+
+    st.subheader("Hipóteses de enquadramento")
+    linhas = []
+    tot_novos = []
+    for nivel, pad_letra, vb_novo in possibilidades:
+        total_novo = vb_novo * (1 + aq_novo_pct + ats_pct)
+        tot_novos.append(total_novo)
+
+        ganho_vb_abs = vb_novo - venc_atual
+        ganho_vb_pct = (ganho_vb_abs / venc_atual * 100) if venc_atual else 0.0
+        ganho_total_abs = total_novo - total_atual_com_61
+        aumento_pct = (ganho_total_abs / total_atual_com_61 * 100) if total_atual_com_61 else 0.0
+
+        linhas.append({
+            "Nível": nivel,
+            "Padrão": pad_letra,
+            "Vencimento base atual": fmt_moeda(venc_atual),
+            "Vencimento base novo": fmt_moeda(vb_novo),
+            "Ganho VB (R$)": fmt_moeda(ganho_vb_abs),
+            "Ganho VB (%)": f"{ganho_vb_pct:.2f}%",
+            "AQ Novo": f"{int(aq_novo_pct*100)}%",
+            "ATS Novo": f"{int(ats_pct*100)}%",
+            "Total Atual (c/ 6,1%)": fmt_moeda(total_atual_com_61),
+            "Total Novo": fmt_moeda(total_novo),
+            "Ganho total (R$)": fmt_moeda(ganho_total_abs),
+            "% de aumento total": f"{aumento_pct:.2f}%"
+        })
+    cols_order = ["Nível","Padrão","Vencimento base atual","Vencimento base novo","Ganho VB (R$)","Ganho VB (%)","AQ Novo","ATS Novo","Total Atual (c/ 6,1%)","Total Novo","Ganho total (R$)","% de aumento total"]
+    st.dataframe(pd.DataFrame(linhas)[cols_order], use_container_width=True)
+
+    # Seletor: rádio + "Selecionar todas"
+    if possibilidades:
+        opcoes = [f"{n}/{p}" for (n,p,_) in possibilidades]
+        selecionar_todas = False
+        if len(opcoes) >= 2:
+            selecionar_todas = st.checkbox("Selecionar todas as hipóteses", value=st.session_state.get("selecionar_todas", False))
+            st.session_state["selecionar_todas"] = selecionar_todas
+        if selecionar_todas:
+            idx_sel = st.session_state.get("idx_sel", 0)
+            selecionados = list(range(len(opcoes)))
+        else:
+            idx_sel = st.radio("Selecione uma hipótese", list(range(len(opcoes))), format_func=lambda i: opcoes[i], horizontal=True, index=st.session_state.get("idx_sel", 0))
+            st.session_state["idx_sel"] = idx_sel
+            selecionados = [idx_sel]
+
+    # Tabela de carreira com destaque âmbar (IV -> I)
+    st.markdown(f"#### Tabela de carreira (carga: **{st.session_state.get('carga_atual_key','')}**, cargo: **{cargo_norm}**)")
+    niveis = ["IV","III","II","I"]
+    letras = LETRAS
+    import numpy as np
+    data = []
+    for nv in niveis:
+        linha = []
+        for lt in letras:
+            try:
+                val = float(tabela_nova.get(nv, {}).get(lt)) if tabela_nova.get(nv, {}).get(lt) is not None else np.nan
+            except Exception:
+                val = np.nan
+            linha.append(val)
+        data.append(linha)
+    df_carreira = pd.DataFrame(data, index=niveis, columns=letras)
+
+    marcacoes = set()
+    if possibilidades:
+        if st.session_state.get("selecionar_todas", False):
+            for (nv, lt, _vb) in possibilidades:
+                marcacoes.add((str(nv), str(lt)))
+        else:
+            idx = st.session_state.get("idx_sel", 0)
+            n_sel, p_sel, _vb = possibilidades[idx]
+            marcacoes.add((str(n_sel), str(p_sel)))
+
+    def _hl(cell): return "background-color: #FFE08A; font-weight: 700;"
+    styles = pd.DataFrame("", index=df_carreira.index, columns=df_carreira.columns)
+    for (nv, lt) in marcacoes:
+        if nv in styles.index and lt in styles.columns:
+            styles.loc[nv, lt] = _hl(df_carreira.loc[nv, lt])
+    st.dataframe(df_carreira.style.format(lambda v: fmt_moeda(v) if pd.notna(v) else "-").apply(lambda df: styles, axis=None), use_container_width=True)
+
+    # KPIs – total + VB (hipótese selecionada)
+    st.markdown("---")
+    st.subheader("KPIs – Ganho total com o enquadramento")
+    if tot_novos:
+        idx_ref = st.session_state.get("idx_sel", 0) if not st.session_state.get("selecionar_todas", False) else 0
+        idx_ref = min(max(idx_ref, 0), len(tot_novos)-1)
+        total_novo_ref = tot_novos[idx_ref]
+        ganho_total_abs = total_novo_ref - total_atual_com_61
+        ganho_total_pct = (ganho_total_abs / total_atual_com_61 * 100) if total_atual_com_61 else 0.0
+        vb_escolhido = possibilidades[idx_ref][2] if possibilidades else venc_atual
+        ganho_vb_abs = vb_escolhido - venc_atual
+        ganho_vb_pct = (ganho_vb_abs / venc_atual * 100) if venc_atual else 0.0
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Ganho total (R$)", fmt_moeda(ganho_total_abs))
+        c2.metric("Ganho total (%)", f"{ganho_total_pct:.2f}%")
+        c3.metric("Ganho no VB (R$)", fmt_moeda(ganho_vb_abs))
+        c4.metric("Ganho no VB (%)", f"{ganho_vb_pct:.2f}%")
+
+    # Trilhas (destino -> topo K)
+    with st.expander("Trilhas de carreira (hipótese selecionada)", expanded=False):
+        try:
+            if possibilidades:
+                idx_ref = st.session_state.get("idx_sel", 0)
+                idx_ref = min(max(idx_ref, 0), len(possibilidades)-1)
+                nv_sel, pad_sel, vb_sel = possibilidades[idx_ref]
+                vb_top = None
+                try:
+                    vb_top = float(tabela_nova.get(nv_sel, {}).get("K"))
+                except Exception:
+                    vb_top = None
+                trilhas_linhas = []
+                trilhas_linhas.append({"Etapa":"Destino (enquadramento)","Nível":nv_sel,"Padrão":pad_sel,"VB":fmt_moeda(vb_sel)})
+                if vb_top is not None:
+                    trilhas_linhas.append({"Etapa":"Topo do nível (K)","Nível":nv_sel,"Padrão":"K","VB":fmt_moeda(vb_top)})
+                    ganho_topo_abs = vb_top - vb_sel
+                    ganho_topo_pct = (ganho_topo_abs / vb_sel * 100) if vb_sel else 0.0
+                    st.metric("Ganho até o topo (VB)", fmt_moeda(ganho_topo_abs), f"{ganho_topo_pct:.2f}%")
+                st.dataframe(trilhas_linhas, use_container_width=True)
+            else:
+                st.info("Sem hipóteses para montar trilhas.")
+        except Exception as _e:
+            try:
+                st.warning(f"Falha ao montar trilhas: {_e}")
+            except Exception:
+                pass
+
+    # Gráficos simples (placeholder) – só após simular
+    with st.expander("Gráficos – Ganho no enquadramento (hipótese selecionada)", expanded=False):
+        try:
+            import matplotlib.pyplot as plt
+            if possibilidades:
+                n1, p1, vb_novo = possibilidades[st.session_state.get("idx_sel", 0)]
+                total_novo = vb_novo * (1 + aq_novo_pct + ats_pct)
+                ganho_abs_enq = total_novo - total_atual_com_61
+                ganho_pct_enq = (ganho_abs_enq / total_atual_com_61 * 100) if total_atual_com_61 else 0.0
+                fig1, ax1 = plt.subplots(figsize=(5,2.5))
+                ax1.bar(["Ganho (R$)"], [ganho_abs_enq]); ax1.set_title("Ganho absoluto no enquadramento")
+                st.pyplot(fig1)
+                fig2, ax2 = plt.subplots(figsize=(5,2.5))
+                ax2.bar(["Ganho (%)"], [ganho_pct_enq]); ax2.set_title("Ganho percentual no enquadramento")
+                st.pyplot(fig2)
+        except Exception as e:
+            st.warning(f"Falha ao gerar gráficos: {e}")
+
+else:
+    st.info("Defina os parâmetros e clique em **Simular**.")

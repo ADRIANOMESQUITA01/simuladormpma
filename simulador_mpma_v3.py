@@ -1,0 +1,194 @@
+
+import json
+import streamlit as st
+
+st.set_page_config(page_title="Simulador MPMA – v3", layout="wide")
+st.title("Simulador MPMA – v3 (classe automática por padrão + KPIs topo IV/K)")
+
+JSON_PATH = "dicionario.json"
+
+@st.cache_data
+def carregar_tabelas():
+    with open(JSON_PATH, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+tabelas = carregar_tabelas()
+AQ_ATUAL = tabelas["AQ_atual"]
+AQ_NOVO  = tabelas["AQ_novo"]
+
+# ---------------------- Utilidades ----------------------
+def normaliza_cargo(c):
+    c = (c or "").strip().lower()
+    if "analista" in c:
+        return "Analista Ministerial"
+    if "auxiliar" in c:
+        return "Auxiliar Ministerial"
+    if "técn" in c or "tecn" in c:
+        return "Técnico Ministerial"
+    return c
+
+def classe_por_padrao(p):
+    # A: 1-5; B: 6-10; C: 11-15
+    if 1 <= p <= 5:
+        return "A"
+    if 6 <= p <= 10:
+        return "B"
+    if 11 <= p <= 15:
+        return "C"
+    return None
+
+def ats_percent(anos):
+    # 5% a cada 5 anos; teto 35%
+    blocos = max(0, anos // 5)
+    return min(blocos * 0.05, 0.35)
+
+def buscar_enquadramentos(valor_ref, tabela_nova):
+    # Regra de enquadramento:
+    # 1) retorna TODAS as posições (nível/padrão) com valor exatamente igual ao valor de referência;
+    # 2) se não houver, retorna TODAS as posições com o MENOR valor imediatamente superior.
+    iguais, superiores = [], []
+    min_sup = None
+    for nivel, linha in tabela_nova.items():
+        for padrao, valor in linha.items():
+            if abs(valor - valor_ref) < 1e-2:
+                iguais.append((nivel, padrao, valor))
+            elif valor > valor_ref:
+                if (min_sup is None) or (valor < min_sup):
+                    min_sup = valor
+                    superiores = [(nivel, padrao, valor)]
+                elif abs(valor - min_sup) < 1e-9:
+                    superiores.append((nivel, padrao, valor))
+    if iguais:
+        return sorted(iguais, key=lambda x: (x[0], x[1]))
+    return sorted(superiores, key=lambda x: (x[0], x[1]))
+
+def fmt_moeda(v):
+    return f"R$ {v:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+# ---------------------- Entradas ----------------------
+c1, c2, c3 = st.columns([1.2, 1, 1])
+with c1:
+    cargo = st.selectbox("Cargo", ["Analista Ministerial", "Técnico Ministerial", "Auxiliar Ministerial"])
+with c2:
+    padrao = st.number_input("Padrão atual (1 a 15)", min_value=1, max_value=15, value=15, step=1)
+with c3:
+    carga = st.selectbox("Carga horária (plano FGV)", ["30h", "35h"])
+
+c4, c5, c6 = st.columns(3)
+with c4:
+    titulo_atual = st.selectbox("Título atual (AQ atual)", ["Nenhum","Graduacao","Especializacao","Mestrado","Doutorado"])
+with c5:
+    titulo_novo = st.selectbox("Título novo (AQ novo)", ["Nenhum","Graduacao","Especializacao","Mestrado","Doutorado"])
+with c6:
+    anos_servico = st.number_input("Anos de serviço (ATS)", min_value=0, max_value=50, value=18, step=1)
+
+# Classe é derivada automaticamente do padrão
+classe = classe_por_padrao(padrao)
+st.info(f"Classe atual inferida pelo Padrão {padrao}: **{classe}** (A:1-5, B:6-10, C:11-15)")
+
+# ---------------------- Validações e dados ----------------------
+cargo_norm = normaliza_cargo(cargo)
+
+# Guard-rail: Auxiliar não possui 35h
+if cargo_norm == "Auxiliar Ministerial" and carga == "35h":
+    st.error("Auxiliar Ministerial não possui tabela FGV de 35h. Selecione 30h.")
+    st.stop()
+
+# Vencimento base atual
+venc_atual = (
+    tabelas.get("atual", {})
+           .get(cargo_norm, {})
+           .get(classe, {})
+           .get(str(padrao), None)
+)
+
+if venc_atual is None:
+    classes_disp = list(tabelas.get("atual", {}).get(cargo_norm, {}).keys())
+    padroes_disp = list(tabelas.get("atual", {}).get(cargo_norm, {}).get(classe, {}).keys())
+    msg_extra = f"Padrões disponíveis na classe {classe}: {', '.join(padroes_disp) if padroes_disp else '—'}"
+    st.error(
+        f"Combinação não encontrada na carreira atual.\n\n"
+        f"- Cargo informado: **{cargo}** (interno: **{cargo_norm}**)\n"
+        f"- Classe inferida: **{classe}** • Padrão: **{padrao}**\n\n"
+        f"Classes disponíveis para {cargo_norm}: {', '.join(classes_disp) if classes_disp else '—'}\n"
+        f"{msg_extra}"
+    )
+    st.stop()
+
+# Tabela FGV alvo
+if carga not in tabelas.get("FGV", {}) or cargo_norm not in tabelas["FGV"][carga]:
+    st.error("Não há tabela FGV para a combinação escolhida (verifique cargo e carga horária).")
+    st.stop()
+
+tabela_nova = tabelas["FGV"][carga][cargo_norm]
+
+# ---------------------- Ação ----------------------
+if st.button("Simular"):
+    valor_ref = venc_atual * 1.061  # 6,1%
+    possibilidades = buscar_enquadramentos(valor_ref, tabela_nova)
+
+    aq_atual_pct = AQ_ATUAL.get(titulo_atual, 0.0)
+    aq_novo_pct  = AQ_NOVO.get(titulo_novo, 0.0)
+    ats_pct      = ats_percent(anos_servico)
+
+    total_atual_com_61 = (venc_atual + (aq_atual_pct * venc_atual) + (ats_pct * venc_atual)) * 1.061
+
+    # KPIs principais
+    k1, k2, k3 = st.columns(3)
+    k1.metric("VB Atual", fmt_moeda(venc_atual))
+    k2.metric("Valor de Referência (VB×1,061)", fmt_moeda(valor_ref))
+    k3.metric("Total Atual (c/ 6,1%)", fmt_moeda(total_atual_com_61))
+
+    if not possibilidades:
+        st.warning("Nenhuma posição encontrada igual ao valor de referência ou com o menor valor imediatamente superior.")
+    else:
+        linhas = []
+        for nivel, pad_letra, vb_novo in possibilidades:
+            total_novo = vb_novo * (1 + aq_novo_pct + ats_pct)
+            aumento_pct = ((total_novo - total_atual_com_61) / total_atual_com_61 * 100) if total_atual_com_61 else 0.0
+            linhas.append({
+                "Nível": nivel,
+                "Padrão": pad_letra,
+                "Vencimento base atual": fmt_moeda(venc_atual),
+                "Vencimento base novo": fmt_moeda(vb_novo),
+                "AQ Novo": f"{int(aq_novo_pct*100)}%",
+                "ATS Novo": f"{int(ats_pct*100)}%",
+                "Total Atual (c/ 6,1%)": fmt_moeda(total_atual_com_61),
+                "Total Novo": fmt_moeda(total_novo),
+                "% de aumento total": f"{aumento_pct:.2f}%"
+            })
+
+        st.subheader("Hipóteses de enquadramento")
+        st.dataframe(linhas, use_container_width=True)
+
+        # KPI – Ganho ao chegar ao topo (IV/K)
+        vb_top = tabelas["FGV"][carga][cargo_norm]["IV"].get("K")
+        if vb_top is not None:
+            total_top = vb_top * (1 + aq_novo_pct + ats_pct)
+            ganho_abs = total_top - total_atual_com_61
+            ganho_pct = (ganho_abs / total_atual_com_61 * 100) if total_atual_com_61 else 0.0
+
+            st.markdown("---")
+            st.subheader("KPI – Ganho ao chegar ao topo (IV/K)")
+            g1, g2, g3, g4 = st.columns(4)
+            g1.metric("VB topo (IV/K)", fmt_moeda(vb_top))
+            g2.metric("Total no topo (AQ novo + ATS)", fmt_moeda(total_top))
+            g3.metric("Total atual (c/ 6,1%)", fmt_moeda(total_atual_com_61))
+            g4.metric("Ganho total no topo", fmt_moeda(ganho_abs), f"{ganho_pct:.2f}%")
+
+        # Nota explicativa
+        st.markdown("---")
+        st.markdown("### Nota Explicativa")
+        st.markdown(
+            f"""
+- Classe inferida: {classe} (A:1-5, B:6-10, C:11-15) a partir do Padrão {padrao}.  
+- Valor de referência = VB atual × 1,061 = {fmt_moeda(valor_ref)}.  
+- Regra de enquadramento: todas as posições com valor igual ao de referência; na ausência, todas as posições com o menor valor imediatamente superior.  
+- AQ atual aplicado: {int(aq_atual_pct*100)}%; AQ novo aplicado: {int(aq_novo_pct*100)}%.  
+- ATS (5% a cada 5 anos, teto 35%) para {anos_servico} anos = {int(ats_pct*100)}%.  
+- Total Atual (com 6,1%) = (VB atual + AQ_atual×VB + ATS×VB) × 1,061.  
+- Total Novo = VB novo × (1 + AQ_novo + ATS).  
+"""
+        )
+else:
+    st.info("Defina os parâmetros e clique em **Simular**.")
